@@ -1,102 +1,59 @@
 package com.streaksage.controller;
 
-import com.streaksage.dto.HabitCompletionDTO;
-import com.streaksage.dto.HabitDTO;
-import com.streaksage.model.Habit;
-import com.streaksage.model.Streak;
+import com.streaksage.dto.HabitRequest;
+import com.streaksage.dto.HabitResponse;
+import com.streaksage.dto.StreakResponse;
+import com.streaksage.entity.HabitStatus;
 import com.streaksage.service.HabitService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.ResponseEntity;
+import com.streaksage.service.StreakQueryService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
+import javax.validation.Valid;
 import java.util.List;
+import java.util.stream.Collectors;
 
 @RestController
-@RequestMapping("/api/habits")
-@CrossOrigin(origins = "http://localhost:5173")
+@RequestMapping("/api/v1/users/{userId}/habits")
+@RequiredArgsConstructor
 public class HabitController {
 
-    @Autowired
-    private HabitService habitService;
-
-    // ─── HABIT CRUD ───────────────────────────────────────────
-
-    @GetMapping
-    public ResponseEntity<List<HabitDTO>> getAllHabits() {
-        return ResponseEntity.ok(habitService.getAllHabits());
-    }
-
+    private final HabitService habitService;
+    private final StreakQueryService streakQueryService;
 
     @PostMapping
-    public ResponseEntity<HabitDTO> createHabit(@RequestBody Habit habit) {
-        return ResponseEntity.ok(habitService.createHabit(habit));
+    @ResponseStatus(HttpStatus.CREATED)
+    public HabitResponse create(@PathVariable Long userId, @Valid @RequestBody HabitRequest req) {
+        return HabitResponse.from(habitService.create(userId, req));
     }
 
-    @PutMapping("/{id}")
-    public ResponseEntity<HabitDTO> updateHabit(
-            @PathVariable Long id,
-            @RequestBody Habit habit) {
-        return ResponseEntity.ok(habitService.updateHabit(id, habit));
+    @GetMapping
+    public List<HabitResponse> list(@PathVariable Long userId,
+                                    @RequestParam(required = false) HabitStatus status) {
+        return habitService.list(userId, status).stream().map(HabitResponse::from).collect(Collectors.toList());
     }
 
-    @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteHabit(@PathVariable Long id) {
-        habitService.deleteHabit(id);
-        return ResponseEntity.noContent().build();
+    @GetMapping("/{habitId}")
+    public HabitResponse get(@PathVariable Long userId, @PathVariable Long habitId) {
+        return HabitResponse.from(habitService.getOwned(userId, habitId));
     }
 
-    @PutMapping("/{id}/archive")
-    public ResponseEntity<Habit> archiveHabit(@PathVariable Long id) {
-        return ResponseEntity.ok(habitService.archiveHabit(id));
+    @PutMapping("/{habitId}")
+    public HabitResponse update(@PathVariable Long userId, @PathVariable Long habitId,
+                                @Valid @RequestBody HabitRequest req) {
+        return HabitResponse.from(habitService.update(userId, habitId, req));
     }
 
-    // ─── COMPLETIONS ──────────────────────────────────────────
-
-    // Request body for completion
-    public static class CompletionRequest {
-        private String notes;
-        public String getNotes() { return notes; }
-        public void setNotes(String notes) { this.notes = notes; }
+    /** Soft delete (archive). History and streak are preserved. */
+    @DeleteMapping("/{habitId}")
+    public HabitResponse archive(@PathVariable Long userId, @PathVariable Long habitId) {
+        return HabitResponse.from(habitService.archive(userId, habitId));
     }
 
-    @PostMapping("/{id}/complete")
-    public ResponseEntity<Void> markComplete(
-            @PathVariable Long id,
-            @RequestBody(required = false) CompletionRequest request) {
-        String notes = request != null ? request.getNotes() : null;
-        habitService.markComplete(id, notes);
-        return ResponseEntity.ok().build();
-    }
-
-    @PostMapping("/{id}/skip")
-    public ResponseEntity<Void> markSkipped(
-            @PathVariable Long id,
-            @RequestBody(required = false) CompletionRequest request) {
-        String notes = request != null ? request.getNotes() : null;
-        habitService.markSkipped(id, notes);
-        return ResponseEntity.ok().build();
-    }
-
-    @PostMapping("/{id}/fail")
-    public ResponseEntity<Void> markFailed(
-            @PathVariable Long id,
-            @RequestBody(required = false) CompletionRequest request) {
-        String notes = request != null ? request.getNotes() : null;
-        habitService.markFailed(id, notes);
-        return ResponseEntity.ok().build();
-    }
-
-    // ─── HISTORY ──────────────────────────────────────────────
-
-    @GetMapping("/{id}/history")
-    public ResponseEntity<List<HabitCompletionDTO>> getHistory(@PathVariable Long id) {
-        return ResponseEntity.ok(habitService.getLast30Days(id));
-    }
-
-    // ─── STREAK ───────────────────────────────────────────────
-
-    @GetMapping("/{id}/streak")
-    public ResponseEntity<Streak> getStreak(@PathVariable Long id) {
-        return ResponseEntity.ok(habitService.getStreak(id));
+    /** Served from Redis (pre-computed by the streak consumer). */
+    @GetMapping("/{habitId}/streak")
+    public StreakResponse streak(@PathVariable Long userId, @PathVariable Long habitId) {
+        return streakQueryService.getStreak(userId, habitId);
     }
 }

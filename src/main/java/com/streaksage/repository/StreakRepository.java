@@ -1,12 +1,20 @@
 package com.streaksage.repository;
 
-import com.streaksage.model.Streak;
+import com.streaksage.entity.Streak;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.stereotype.Repository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
-import java.util.Optional;
+import java.time.LocalDate;
 
-@Repository
 public interface StreakRepository extends JpaRepository<Streak, Long> {
-    Optional<Streak> findByHabitId(Long habitId);
+
+    /**
+     * Best streak ever and number of streaks still "alive" (completed today or yesterday)
+     * for a user — one scan over idx_streaks_user.
+     */
+    @Query(value = "SELECT COALESCE(MAX(longest_streak), 0) AS bestStreak,"
+            + " COALESCE(SUM(CASE WHEN last_completed_date >= :aliveSince THEN 1 ELSE 0 END), 0) AS activeStreaks"
+            + " FROM streaks WHERE user_id = :userId", nativeQuery = true)
+    StreakAggregates aggregateForUser(@Param("userId") Long userId, @Param("aliveSince") LocalDate aliveSince);
 }

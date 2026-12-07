@@ -1,214 +1,74 @@
 package com.streaksage.service;
 
-import com.streaksage.config.KafkaConfig;
-import com.streaksage.dto.HabitCompletionDTO;
-import com.streaksage.dto.HabitDTO;
-import com.streaksage.event.HabitEvent;
-import com.streaksage.kafka.KafkaProducer;
-import com.streaksage.model.Habit;
-import com.streaksage.model.HabitCompletion;
-import com.streaksage.model.Streak;
-import com.streaksage.repository.HabitCompletionRepository;
+import com.streaksage.dto.HabitRequest;
+import com.streaksage.entity.Habit;
+import com.streaksage.entity.HabitStatus;
+import com.streaksage.entity.User;
+import com.streaksage.exception.NotFoundException;
+import com.streaksage.kafka.event.HabitEvent;
+import com.streaksage.kafka.event.HabitEventType;
 import com.streaksage.repository.HabitRepository;
-import com.streaksage.repository.StreakRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDate;
+import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
 public class HabitService {
 
-    @Autowired
-    private HabitRepository habitRepository;
+    private final HabitRepository habitRepository;
+    private final UserService userService;
+    /** Domain events are forwarded to Kafka only after the DB transaction commits. */
+    private final ApplicationEventPublisher events;
 
-    @Autowired
-    private HabitCompletionRepository completionRepository;
-
-    @Autowired
-    private StreakRepository streakRepository;
-
-    @Autowired
-    private KafkaProducer kafkaProducer;
-
-    @Autowired
-    private RedisCacheService redisCacheService;
-
-    // ─── HABIT CRUD ───────────────────────────────────────────
-
-    public List<HabitDTO> getAllHabits() {
-        return habitRepository.findByDeletedAtIsNull()
-                .stream()
-                .map(HabitDTO::fromEntity)    // ← convert each Habit to HabitDTO
-                .collect(java.util.stream.Collectors.toList());
-    }
-
-    public HabitDTO     createHabit(Habit habit) {
+    @Transactional
+    public Habit create(Long userId, HabitRequest req) {
+        User user = userService.get(userId);
+        Habit habit = new Habit();
+        habit.setUser(user);
+        habit.setName(req.getName());
+        habit.setDescription(req.getDescription());
         Habit saved = habitRepository.save(habit);
-        kafkaProducer.sendHabitCreated(
-                new HabitEvent(saved.getId(), "CREATED", LocalDate.now())
-        );
-        return HabitDTO.fromEntity(saved);
+        events.publishEvent(HabitEvent.of(HabitEventType.HABIT_CREATED, userId, saved.getId(), null));
+        return saved;
     }
 
-    public HabitDTO updateHabit(Long id, Habit updated) {
-        Habit habit = habitRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Habit not found"));
-        habit.setName(updated.getName());
-        habit.setDescription(updated.getDescription());
-        habit.setColor(updated.getColor());
-        habit.setFrequency(updated.getFrequency());
-        return HabitDTO.fromEntity(habitRepository.save(habit));
+    @Transactional(readOnly = true)
+    public List<Habit> list(Long userId, HabitStatus status) {
+        userService.get(userId);
+        return status == null
+                ? habitRepository.findByUserIdOrderByCreatedAtDesc(userId)
+                : habitRepository.findByUserIdAndStatusOrderByCreatedAtDesc(userId, status);
     }
 
-    public void deleteHabit(Long id) {
-        Habit habit = habitRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Habit not found"));
-
-        // Soft delete — just set deletedAt!
-        habit.setDeletedAt(java.time.LocalDateTime.now());
-        habitRepository.save(habit);
-
-        // Publish HABIT_DELETED event to Kafka
-        kafkaProducer.sendHabitDeleted(
-                new HabitEvent(id, "DELETED", LocalDate.now())
-        );
+    @Transactional(readOnly = true)
+    public Habit getOwned(Long userId, Long habitId) {
+        return habitRepository.findByIdAndUserId(habitId, userId)
+                .orElseThrow(() -> new NotFoundException("Habit " + habitId + " not found for user " + userId));
     }
 
-    public Habit archiveHabit(Long id) {
-        Habit habit = habitRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Habit not found"));
-        habit.setArchived(true);
-        return habitRepository.save(habit);
+    @Transactional
+    public Habit update(Long userId, Long habitId, HabitRequest req) {
+        Habit habit = getOwned(userId, habitId);
+        habit.setName(req.getName());
+        habit.setDescription(req.getDescription());
+        events.publishEvent(HabitEvent.of(HabitEventType.HABIT_UPDATED, userId, habitId, null));
+        return habit;
     }
 
-    // ─── COMPLETIONS ──────────────────────────────────────────
-
-    public void markComplete(Long habitId, String notes) {
-        LocalDate today = LocalDate.now();
-
-        // Check if already logged today
-        Optional<HabitCompletion> existing =
-                completionRepository.findByHabitIdAndCompletedDate(habitId, today);
-
-        if (existing.isPresent()) {
-            // Update existing entry
-            HabitCompletion completion = existing.get();
-            completion.setStatus(HabitCompletion.Status.COMPLETED);
-            completion.setNotes(notes);
-            completionRepository.save(completion);
-        } else {
-            // Create new entry
-            Habit habit = habitRepository.findById(habitId)
-                    .orElseThrow(() -> new RuntimeException("Habit not found"));
-
-            HabitCompletion completion = HabitCompletion.builder()
-                    .habit(habit)
-                    .completedDate(today)
-                    .status(HabitCompletion.Status.COMPLETED)
-                    .notes(notes)
-                    .build();
-
-            completionRepository.save(completion);
+    /** Soft delete: history and streak are kept, the habit stops counting as "active". */
+    @Transactional
+    public Habit archive(Long userId, Long habitId) {
+        Habit habit = getOwned(userId, habitId);
+        if (habit.isActive()) {
+            habit.setStatus(HabitStatus.ARCHIVED);
+            habit.setArchivedAt(Instant.now());
+            events.publishEvent(HabitEvent.of(HabitEventType.HABIT_ARCHIVED, userId, habitId, null));
         }
-
-        // Publish HABIT_COMPLETED event to Kafka
-        // Kafka consumer will update streak + invalidate Redis cache
-        kafkaProducer.sendHabitCompleted(
-                new HabitEvent(habitId, "COMPLETED", today, notes)
-        );
-    }
-
-    public void markSkipped(Long habitId, String notes) {
-        LocalDate today = LocalDate.now();
-
-        Optional<HabitCompletion> existing =
-                completionRepository.findByHabitIdAndCompletedDate(habitId, today);
-
-        if (existing.isPresent()) {
-            HabitCompletion completion = existing.get();
-            completion.setStatus(HabitCompletion.Status.SKIPPED);
-            completion.setNotes(notes);
-            completionRepository.save(completion);
-        } else {
-            Habit habit = habitRepository.findById(habitId)
-                    .orElseThrow(() -> new RuntimeException("Habit not found"));
-
-            HabitCompletion completion = HabitCompletion.builder()
-                    .habit(habit)
-                    .completedDate(today)
-                    .status(HabitCompletion.Status.SKIPPED)
-                    .notes(notes)
-                    .build();
-
-            completionRepository.save(completion);
-        }
-
-        // Publish HABIT_SKIPPED event to Kafka
-        kafkaProducer.sendHabitSkipped(
-                new HabitEvent(habitId, "SKIPPED", today, notes)
-        );
-    }
-
-    public void markFailed(Long habitId, String notes) {
-        LocalDate today = LocalDate.now();
-
-        Optional<HabitCompletion> existing =
-                completionRepository.findByHabitIdAndCompletedDate(habitId, today);
-
-        if (existing.isPresent()) {
-            HabitCompletion completion = existing.get();
-            completion.setStatus(HabitCompletion.Status.FAILED);
-            completion.setNotes(notes);
-            completionRepository.save(completion);
-        } else {
-            Habit habit = habitRepository.findById(habitId)
-                    .orElseThrow(() -> new RuntimeException("Habit not found"));
-
-            HabitCompletion completion = HabitCompletion.builder()
-                    .habit(habit)
-                    .completedDate(today)
-                    .status(HabitCompletion.Status.FAILED)
-                    .notes(notes)
-                    .build();
-
-            completionRepository.save(completion);
-        }
-
-        // No Kafka event for failed — streak stays as is
-    }
-
-    // ─── HISTORY ──────────────────────────────────────────────
-
-    public List<HabitCompletionDTO> getLast30Days(Long habitId) {
-        LocalDate end = LocalDate.now();
-        LocalDate start = end.minusDays(29);
-        return completionRepository
-                .findByHabitIdAndCompletedDateBetween(habitId, start, end)
-                .stream()
-                .map(HabitCompletionDTO::fromEntity)  // ← convert to DTO
-                .collect(java.util.stream.Collectors.toList());
-    }
-
-    // ─── STREAK ───────────────────────────────────────────────
-
-    public Streak getStreak(Long habitId) {
-
-        // 1. Check Redis cache first
-        Streak cached = redisCacheService.getCachedStreak(habitId);
-        if (cached != null) {
-            return cached;   // ← return instantly from cache!
-        }
-
-        // 2. Cache miss → get from MySQL
-        Streak streak = streakRepository.findByHabitId(habitId)
-                .orElseThrow(() -> new RuntimeException("Streak not found"));
-
-        // 3. Store in Redis for next time
-        redisCacheService.cacheStreak(habitId, streak);
-
-        return streak;
+        return habit;
     }
 }

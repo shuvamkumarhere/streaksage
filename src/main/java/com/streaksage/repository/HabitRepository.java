@@ -1,20 +1,19 @@
 package com.streaksage.repository;
 
-import com.streaksage.model.Habit;
+import com.streaksage.entity.Habit;
+import com.streaksage.entity.HabitStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.stereotype.Repository;
 
 import java.util.List;
+import java.util.Optional;
 
-@Repository
 public interface HabitRepository extends JpaRepository<Habit, Long> {
-    List<Habit> findByDeletedAtIsNull();
-    // That's it! Just by extending JpaRepository you get all these methods for free:
-    // Method
-    // findAll() Get all habits
-    // findById(id)Get habit by id
-    // save(habit)Create or update habit
-    // deleteById(id)Delete habit by id
-    // existsById(id)Check if habit exists
-    // count()Count all habits
+
+    Optional<Habit> findByIdAndUserId(Long id, Long userId);
+
+    List<Habit> findByUserIdOrderByCreatedAtDesc(Long userId);
+
+    List<Habit> findByUserIdAndStatusOrderByCreatedAtDesc(Long userId, HabitStatus status);
+
+    long countByUserId(Long userId);
 }
